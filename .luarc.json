@@ -1,0 +1,12 @@
+{
+    "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+    "runtime.version": "Lua 5.3",
+    "workspace.library": [
+        "util/Codex.lua",
+        "D:/Development/DU-LuaTypes/du-globals.lua"
+    ],
+    "workspace.checkThirdParty": false,
+    "diagnostics.globals": [
+        "traceback"
+    ]
+}

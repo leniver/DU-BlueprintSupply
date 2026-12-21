@@ -1,0 +1,32 @@
+{
+  "cli": {
+    "fmtVersion": 3
+  },
+  "name": "Blueprint Supply",
+  "description": "Gathers what blueprints need in one container with honeycomb refineries, glass furnaces and transfer units",
+  "sourcePath": "src",
+  "outputPath": "out",
+  "libs": [],
+  "builds": {
+    "main": {
+      "name": "main",
+      "type": "control",
+      "slots": {}
+    }
+  },
+  "targets": [
+    {
+      "name": "production",
+      "handleErrors": false,
+      "minify": false,
+      "stripComments": false,
+      "variables": {}
+    }
+  ],
+  "internalPaths": [
+    "autoconf/",
+    "cpml/",
+    "pl/",
+    "utils/event"
+  ]
+}

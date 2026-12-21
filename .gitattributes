@@ -1,0 +1,2 @@
+# DU-LuaC's library.embedFile escapes "\n" but not "\r": a CRLF checkout breaks the embedded render script.
+* text=auto eol=lf
