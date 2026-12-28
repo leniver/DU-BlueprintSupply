@@ -58,8 +58,6 @@ links[#links + 1] = order.element
 links[#links + 1] = voxels.element
 local screen = world:newScreen()
 links[#links + 1] = screen.element
-local databank = world:newDatabank()
-links[#links + 1] = databank.element
 
 -- Instruction counting
 local count = 0
@@ -106,11 +104,6 @@ for _ = 1, seconds do
         end
     end
 end
--- A restart with the list in the databank
-local unit2, system2 = world:newBoard(links)
-note("onStart (restart, databank)", counted(function()
-    Supply.start({ unit = unit2, system = system2, blueprints = BLOCK })
-end))
 
 local names = {}
 for name in pairs(worst) do

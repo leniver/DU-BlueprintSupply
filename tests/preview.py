@@ -6,7 +6,6 @@ Runs src/screen/render.lua in Lua 5.3 (lupa) with sample data and the render API
 Pillow and the game's Play fonts. Shapes go layer by layer, and within a layer by shape type like DU (boxes, rounded
 boxes, circles, images, lines, text). Item icons come from the game client when found, else a grey square.
 """
-import json
 import pathlib
 import sys
 
@@ -59,9 +58,24 @@ SAMPLES = {
     "list": {"p": "", "d": 4, "n": 19, "u": [3, 20, 2, 5, 1], "r": ROWS, "c": ["Order 2", "Voxels"]},
     "icons": {"p": "", "d": 1, "n": 4, "u": [1, 20, 1, 5, 0], "r": ICON_ROWS, "c": ["Order 2", "Voxels"]},
     "pages": {"p": "", "d": 8, "n": 38, "u": [3, 20, 2, 5, 0], "r": ROWS + ROWS, "c": ["Order 2", "Voxels"]},
+    # The in-game master of 2026-12-28 with its satellite, and a unit left out: the widest header
+    "satellites": {"p": "", "d": 40, "n": 102, "u": [6, 10, 12, 16, 1], "r": ROWS, "c": ["Order 2", "Voxels"],
+                   "sat": [1, 4, 0]},
     "problem": {"p": "Blueprint JSON, line 12: unexpected \"h\" (paste only the JSON copied from a blueprint)",
                 "d": 0, "n": 0, "u": [0, 0, 0, 0, 0], "r": [], "c": ["", ""]},
 }
+
+
+def encode(data: dict) -> str:
+    """The board's screen text, as Supply:screenText writes it (tab-separated lines, "BS1" first)."""
+    def field(value):
+        return str(value).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+    first = ["BS1", data["d"], data["n"], *data["u"], data["c"][0], data["c"][1], data["p"], data.get("l", ""),
+             *data.get("sat", [0, 0, 0])]
+    lines = ["\t".join(field(value) for value in first)]
+    lines += ["\t".join(field(value) for value in row) for row in data["r"]]
+    return "\n".join(lines)
 
 
 def record(script: str, data: dict, time: float):
@@ -115,7 +129,7 @@ def record(script: str, data: dict, time: float):
         "getCursorDown": lambda: False,
         "getCursorPressed": lambda: False,
         "getCursorReleased": lambda: False,
-        "getInput": lambda: "MSG 1 1/1 " + json.dumps(data),
+        "getInput": lambda: "MSG 1 1/1 " + encode(data),
         "setOutput": lambda value: None,
         "requestAnimationFrame": lambda frames: None,
         "setBackgroundColor": lambda r, g, b: state.update(background=(r, g, b)),

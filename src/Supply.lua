@@ -19,11 +19,16 @@
 -- * Factories and transfer units on one item work independently. A unit that jams moves on to the item waiting longest; the
 --   jammed item waits retryMinutes, which gives the other factories time to make its ingredients. A factory also
 --   gives way to a waiting honeycomb after switchMinutes.
+-- * A transfer unit may also take from containers the board doesn't read (elements, say). An item the storage lacks
+--   and no factory makes is tried there, unit by unit: one that finds none tries it again after retryMinutes, and the
+--   board remembers (in memory only, for this run) which unit moved which item, so that unit goes for it again.
 
 local Blueprints = require("Blueprints")
 local Containers = require("Containers")
+local Link = require("Link")
+local Remote = require("Remote")
+local Satellite = require("Satellite")
 local ScreenLink = require("ScreenLink")
-local Stored = require("Stored")
 
 local Supply = {}
 Supply.__index = Supply
@@ -52,10 +57,12 @@ local PARSE_SLICE = 150 -- blueprint entries read per slice
 local CHECK_SLICE = 25 -- items checked (name, icon, recipes) per slice
 local MAX_PICKS = 4 -- idle units looking for an item per look at the units
 local CHECK_EVERY = 10 -- seconds between two checks of a busy unit for a better item
+local BOARDS_POLL = 0.25 -- seconds between two reads of the other boards' heartbeats (Link.lua)
 
 -- How good an item is for a transfer unit (Supply:transferScore), lower first
-local FIRST_WITH_STOCK = 0 -- no transfer unit on it, the storage holds a batch
+local FIRST_WITH_STOCK = 0 -- no transfer unit on it, the storage holds a batch (or this unit moved some this run)
 local FIRST_UNKNOWN = 1 -- no transfer unit on it, the storage not read yet
+local FIRST_UNREAD = 1.5 -- no transfer unit on it, the storage lacks it, this unit's other containers may hold some
 local EXTRA = 2 -- one more on it (plus a hundredth per unit already on it: the items with fewest first)
 local WAIT_REFILL = 3 -- no transfer unit on it, the storage lacks it, the factories refill it: wait there jammed
 
@@ -155,11 +162,31 @@ function Supply.start(options)
 
     self.blueprints = options.blueprints
     self.items, self.byId = {}, {}
+    -- Which transfer unit moved a batch of which item during this run: canMove[worker][item id] = true. In memory
+    -- only: a unit's containers change while the board is off.
+    self.canMove = {}
     self:findUnits()
+    if self.screen == nil and self.databank ~= nil then
+        -- Every board runs this configuration: one with a databank and no screen is a satellite of the board with
+        -- the screen. It reads neither containers nor blueprints.
+        return Satellite.start({ unit = self.unit, system = self.system, databank = self.databank,
+            workers = self.workers, blueprints = options.blueprints, stopEachBatch = self.stopEachBatch })
+    end
     if self.screen ~= nil then
         self.screen.activate()
         self.screen.setRenderScript(library.embedFile("screen/render.lua"))
         self.link = ScreenLink.new(self.screen, floor(now(self.system)))
+        if self.databank ~= nil then
+            -- The master: it finds the satellite boards on the databank and drives their units
+            local okId, id = pcall(self.unit.getLocalId)
+            local okName, name = pcall(self.unit.getName)
+            id = okId and math.tointeger(tonumber(id)) or 0
+            self.boards = Link.new({ databank = self.databank, id = id, role = "master",
+                name = okName and name or "Programming board", transfers = self.transferCount,
+                factories = self.factoryCount })
+            self.remote = Remote.new(self.databank, id, string.format("%.3f", now(self.system)))
+            self.remoteWorkers = {} -- the satellites' units, by their unit table in Remote
+        end
     end
 
     self.unit.hideWidget()
@@ -172,14 +199,25 @@ function Supply.start(options)
             self:protect("screen", self.updateScreen)
         elseif timerId == "screenLink" and self.link ~= nil then
             self:protect("screen link", function() self.link:poll() end)
+        elseif timerId == "boards" then
+            self:protect("boards", self.pollBoards)
         end
     end)
     self.unit:onEvent("onStop", function()
         if self.stopEachBatch then
-            -- Every unit ends its batch and stops; a jammed or pending one stops at once
+            -- Every unit ends its batch and stops; a jammed or pending one stops at once. The satellites get the
+            -- stop, and stop their units by themselves too once the master's heartbeat is gone.
             for _, worker in ipairs(self.workers) do
-                pcall(worker.element.stop, false, false)
+                if not worker.away then
+                    pcall(worker.element.stop, false, false)
+                end
             end
+        end
+        if self.remote ~= nil and not self.steppedDown then
+            pcall(self.remote.flush, self.remote)
+        end
+        if self.boards ~= nil then
+            self.boards:leave()
         end
         if self.screen ~= nil then
             self.screen.setCenteredText("Blueprint Supply stopped")
@@ -193,7 +231,176 @@ function Supply.start(options)
     self.unit.setTimer("supply", TICK)
     self.unit.setTimer("screenData", 1)
     self.unit.setTimer("screenLink", 0.1)
+    if self.boards ~= nil then
+        self.unit.setTimer("boards", BOARDS_POLL)
+        self:protect("boards", self.pollBoards)
+    end
     return self
+end
+
+function Supply:say(text)
+    self.system.print("Blueprint Supply: " .. text)
+end
+
+-- The master reads the boards' heartbeats and the satellites' reports: it names each satellite board that comes or
+-- goes, and the databank's delay from it; the satellites' units join its own, and leave with their board. Two masters
+-- on one databank: the one with the lower local id stays master, the other lets its units go.
+function Supply:pollBoards()
+    local time = now(self.system)
+    local up, gone, measured = self.boards:poll(time)
+    for _, board in ipairs(up) do
+        if board.role == "satellite" then
+            self:say(string.format("satellite board found: %s, %d transfer units, %d factory units.", Link.label(board),
+                board.transfers or 0, board.factories or 0))
+        elseif board.role == "master" and board.id > self.boards.id then
+            self:say(string.format("another master board on this databank, %s: this board has the lower local id "
+                .. "and stays master. Unlink the screen from the other one.", Link.label(board)))
+        end
+    end
+    for _, board in ipairs(gone) do
+        if board.role == "satellite" then
+            self:say(string.format("satellite board %s is gone (stopped, or out of reach): its units are left out "
+                .. "until it is back.", Link.label(board)))
+            self:satelliteGone(board.id, time)
+        end
+    end
+    for _, board in ipairs(measured) do
+        if board.role == "satellite" then
+            self:say(string.format("databank delay from %s: %.2f s (median of 10 heartbeats, %.2f s at most).",
+                Link.label(board), board.delay, board.delayMax))
+        end
+    end
+    local master, selfMaster = self.boards:master()
+    if not selfMaster and not self.steppedDown then
+        self:stepDown(master, time)
+    end
+    if not self.steppedDown then
+        self:readSatellites(time)
+        self.remote:flush()
+    end
+end
+
+-- The satellites' reports that changed: new units join, units back from a gone board are usable again, units no
+-- longer reported (unlinked from their board) leave. A board that restarted voids what was sent before: its units
+-- are let go first.
+function Supply:readSatellites(time)
+    local changed = self.remote:read(self.boards.boards)
+    if #changed == 0 then
+        return
+    end
+    for _, satellite in ipairs(changed) do
+        if satellite.restarted then
+            -- What was sent to its earlier start is void: its units start afresh
+            for _, worker in ipairs(self.workers) do
+                if worker.remote == satellite.id and not worker.away then
+                    self:release(worker, time)
+                end
+            end
+        end
+        if satellite.stuck and not self.stuckSaid then
+            self.stuckSaid = true
+            self:say(string.format("satellite board [%d] doesn't run this board's commands (does it follow another "
+                .. "master?): its units wait.", satellite.id))
+        end
+        local present, joined, members, factories = {}, {}, false, false
+        for _, unit in ipairs(satellite.units) do
+            present[unit] = true
+            local worker = self.remoteWorkers[unit]
+            if worker == nil then
+                worker = self:addRemoteWorker(satellite.id, unit)
+                joined[#joined + 1] = worker
+                factories = factories or worker.kind == "factory"
+            elseif worker.away then
+                worker.away, members = nil, true
+                factories = factories or worker.kind == "factory"
+            end
+        end
+        for unit, worker in pairs(self.remoteWorkers) do
+            if worker.remote == satellite.id and not present[unit] and not worker.away then
+                self:release(worker, time)
+                worker.away, members = true, true
+                factories = factories or worker.kind == "factory"
+            end
+        end
+        if #joined > 0 or members then
+            -- Sorted and counted once, and only when units came or went: a report changes at nearly every read, and
+            -- 29 units join at once (CPU). The factories per honeycomb only when factories came or went.
+            self:sortWorkers()
+            self:recount()
+            if factories then
+                self:countMakers()
+            end
+        end
+        if self.loading == nil and not self.problem then
+            for _, worker in ipairs(joined) do
+                self:adopt(worker, time)
+            end
+        end
+    end
+end
+
+-- A satellite unit joins the master's: placed against the final container and the storage like a linked one; a
+-- transfer unit delivering elsewhere, or a factory delivering somewhere the board doesn't follow, is left out. The
+-- caller sorts and counts the units once all joined, then takes over the ones already at work (adopt).
+function Supply:addRemoteWorker(satelliteId, unit)
+    local element = unit.element
+    local itemId = element.getItemId()
+    local kind = isTransferUnit(self.system, itemId) and "transfer" or "factory"
+    local worker = { element = element, kind = kind, itemId = itemId, name = element.getName(), phase = "idle",
+        phaseAt = 0, missed = {}, remote = satelliteId }
+    self.containers:place(worker, { [self.boards.id] = true, [satelliteId] = true })
+    local containers = self.containers
+    if kind == "transfer" then
+        if containers.finalId ~= nil and worker.outputId ~= containers.finalId then
+            worker.elsewhere = true
+            self:say(string.format("%s, on satellite board [%d], delivers to %s, not to the final container (%s): "
+                .. "left out.", worker.name, satelliteId, containers:nameOf(worker.outputId),
+                containers:nameOf(containers.finalId)))
+        end
+    else
+        self:classifyFactory(worker)
+        if worker.toFinal == false and containers.final == nil then
+            worker.elsewhere, worker.toFinal = true, nil
+        end
+        if worker.elsewhere then
+            self:say(string.format("%s, on satellite board [%d], delivers to %s, neither the storage (%s) nor the final "
+                .. "container (%s): left out.", worker.name, satelliteId, containers:nameOf(worker.outputId),
+                containers:nameOf(containers.storageId), containers:nameOf(containers.finalId)))
+        end
+    end
+    self.workers[#self.workers + 1] = worker
+    self.remoteWorkers[unit] = worker
+    return worker
+end
+
+-- A satellite gone: its units let their items go and are left out until it reports again
+function Supply:satelliteGone(satelliteId, time)
+    for _, worker in ipairs(self.workers) do
+        if worker.remote == satelliteId and not worker.away then
+            self:release(worker, time)
+            worker.away = true
+        end
+    end
+    self.remote:forget(satelliteId)
+    self:recount()
+    self:countMakers()
+end
+
+-- Another master with a lower local id runs on the databank: this board lets its units go (each ends its batch) and
+-- stops deciding until it restarts
+function Supply:stepDown(master, time)
+    self.steppedDown = string.format("Another master board on this databank, %s, has the lower local id: it stays "
+        .. "master. Unlink the screen from one of the two boards, then restart this one.", Link.label(master))
+    self:say(self.steppedDown)
+    for _, worker in ipairs(self.workers) do
+        if worker.item ~= nil then
+            pcall(worker.element.stop, false, false)
+            self:release(worker, time)
+        end
+    end
+    if self.remote ~= nil then
+        self.remote:flush()
+    end
 end
 
 -- DU's sandbox may have no debug.traceback (debug can even be a function there)
@@ -213,7 +420,7 @@ function Supply:protect(where, fn, ...)
     end
 end
 
--- Loads the list (block, databank) in slices on a fast timer, then reports and takes over the units at work
+-- Loads the list (the BLUEPRINTS block) in slices on a fast timer, then reports and takes over the units at work
 function Supply:startLoading()
     self.loading = coroutine.create(function()
         self:loadBlueprints(true)
@@ -248,7 +455,7 @@ function Supply:stepLoading()
 end
 
 function Supply:findUnits()
-    self.workers, self.transferCount, self.factoryCount = {}, 0, 0
+    self.workers = {}
     local containers = {}
     for _, element in ipairs(linkedElements(self.unit)) do
         if type(element.setRenderScript) == "function" then
@@ -256,53 +463,95 @@ function Supply:findUnits()
         elseif type(element.getContent) == "function" then
             containers[#containers + 1] = element
         elseif type(element.setStringValue) == "function" then
-            self.databank = self.databank or element
+            self.databank = self.databank or element -- the link between boards (Link.lua)
         elseif type(element.startMaintain) == "function" then
             local itemId = element.getItemId()
-            local kind = isTransferUnit(self.system, itemId) and "transfer" or "factory"
             self.workers[#self.workers + 1] = {
                 element = element,
-                kind = kind,
+                kind = isTransferUnit(self.system, itemId) and "transfer" or "factory",
                 itemId = itemId,
                 name = element.getName(),
                 phase = "idle",
                 phaseAt = 0,
+                missed = {}, -- transfer unit: item id = when to try it again, its containers lacked it
             }
-            if kind == "transfer" then
-                self.transferCount = self.transferCount + 1
-            else
-                self.factoryCount = self.factoryCount + 1
-            end
         end
     end
+    self:sortWorkers()
+    local okId, boardId = pcall(self.unit.getLocalId)
+    self.containers = Containers.find(containers, self.workers, okId and boardId or nil)
+    for _, worker in ipairs(self.workers) do
+        if worker.kind == "factory" then
+            self:classifyFactory(worker)
+        end
+    end
+    self:recount()
+end
+
+-- Transfer units first, then by name
+function Supply:sortWorkers()
     table.sort(self.workers, function(a, b)
         if a.kind ~= b.kind then
             return a.kind == "transfer"
         end
         return a.name < b.name
     end)
-    local okId, boardId = pcall(self.unit.getLocalId)
-    self.containers = Containers.find(containers, self.workers, okId and boardId or nil)
+end
 
-    -- Where each factory delivers: the final container, the storage, or somewhere no transfer unit takes from
-    self.chained = 0
+-- Where a factory delivers: the final container, the storage, or somewhere the board doesn't follow
+function Supply:classifyFactory(worker)
+    local output = worker.outputId
+    if output == nil or output == self.containers.finalId then
+        worker.toFinal = true
+    elseif output == self.containers.storageId then
+        worker.toFinal = false
+    else
+        worker.elsewhere = true
+    end
+end
+
+-- The units the board has (a gone satellite's left out): transfer units, factories, factories delivering to the
+-- storage, transfer units also taking from containers the board doesn't read
+function Supply:recount()
+    self.transferCount, self.factoryCount, self.chained, self.unreadUnits = 0, 0, 0, 0
     for _, worker in ipairs(self.workers) do
-        if worker.kind == "factory" then
-            local output = worker.outputId
-            if output == nil or output == self.containers.finalId then
-                worker.toFinal = true
-            elseif output == self.containers.storageId then
-                worker.toFinal = false
-                self.chained = self.chained + 1
+        if not worker.away then
+            if worker.kind == "transfer" then
+                self.transferCount = self.transferCount + 1
+                if worker.unread and not worker.elsewhere then
+                    self.unreadUnits = self.unreadUnits + 1
+                end
             else
-                worker.elsewhere = true
+                self.factoryCount = self.factoryCount + 1
+                if worker.toFinal == false then
+                    self.chained = self.chained + 1
+                end
             end
         end
     end
 end
 
--- The list from the BLUEPRINTS block, or from the databank when one is linked (Stored.lua). Inside the loading
--- coroutine it yields between slices.
+-- How many usable factories can make each honeycomb (after a satellite's factories came or went)
+function Supply:countMakers()
+    local factories = {}
+    for _, worker in ipairs(self.workers) do
+        if worker.kind == "factory" and self:usable(worker) then
+            factories[#factories + 1] = worker
+        end
+    end
+    for _, item in ipairs(self.items) do
+        if item.isMaterial then
+            item.makers = 0
+            for _, worker in ipairs(factories) do
+                if self:canMake(worker, item) then
+                    item.makers = item.makers + 1
+                end
+            end
+        end
+    end
+end
+
+-- The list from the BLUEPRINTS block. Inside the loading coroutine it yields between slices.
 function Supply:loadBlueprints(sliced)
     self.items, self.byId, self.problem = {}, {}, nil
     local slice = sliced and PARSE_SLICE or nil
@@ -315,12 +564,7 @@ function Supply:loadBlueprints(sliced)
             .. "deliver to the storage, the board must see what the final container already holds."
         return
     end
-    local items, countOrError
-    if self.databank ~= nil then
-        items, countOrError = Stored.load(self.databank, self.blueprints, slice)
-    else
-        items, countOrError = Blueprints.parse(self.blueprints, nil, slice)
-    end
+    local items, countOrError = Blueprints.parse(self.blueprints, nil, slice)
     if items == nil then
         self.problem = countOrError
         return
@@ -345,7 +589,7 @@ function Supply:loadBlueprints(sliced)
             item.producers, item.recipeCount = producersOf(self.system, item.id)
             item.makers = 0
             for _, worker in ipairs(self.workers) do
-                if worker.kind == "factory" and not worker.elsewhere and self:canMake(worker, item) then
+                if worker.kind == "factory" and self:usable(worker) and self:canMake(worker, item) then
                     item.makers = item.makers + 1
                 end
             end
@@ -363,8 +607,12 @@ end
 
 function Supply:report()
     local system = self.system
-    system.print(string.format("Blueprint Supply: %d factory units, %d transfer units, %s, %s", self.factoryCount,
-        self.transferCount, self.screen and "1 screen" or "no screen", self.databank and "1 databank" or "no databank"))
+    system.print(string.format("Blueprint Supply: %d factory units, %d transfer units, %s", self.factoryCount,
+        self.transferCount, self.screen and "1 screen" or "no screen"))
+    if self.boards ~= nil then
+        system.print("Blueprint Supply: master board (screen and databank linked): satellite boards on the same "
+            .. "databank are named here as they come.")
+    end
     local containers = self.containers
     if containers.finalId ~= nil then
         system.print(string.format("Blueprint Supply: final container %s%s, storage %s%s",
@@ -378,21 +626,24 @@ function Supply:report()
     end
     for _, worker in ipairs(self.workers) do
         if worker.elsewhere then
-            system.print(string.format("Blueprint Supply: %s delivers to %s, where no transfer unit takes from: "
-                .. "left out", worker.name, containers:nameOf(worker.outputId)))
+            system.print(string.format("Blueprint Supply: %s delivers to %s, neither the storage (%s) nor the final "
+                .. "container (%s): left out", worker.name, containers:nameOf(worker.outputId),
+                containers:nameOf(containers.storageId), containers:nameOf(containers.finalId)))
         end
+    end
+    if self.unreadUnits > 0 then
+        -- "also" only when the board reads the storage: without it, the units take from unread containers alone
+        local one, storageRead = self.unreadUnits == 1, containers.storage ~= nil
+        system.print(string.format("Blueprint Supply: %d transfer unit%s %stake%s from containers the board doesn't "
+            .. "read: %s", self.unreadUnits, one and "" or "s", storageRead and "also " or "", one and "s" or "",
+            storageRead and "what the storage lacks and no factory makes (elements) is tried there"
+            or "each one tries there what no factory makes (elements)"))
     end
     if self.problem then
         system.print("Blueprint Supply: " .. self.problem)
         return
     end
-    if self.databank ~= nil then
-        system.print(string.format("Blueprint Supply: %d items in the databank, %s", #self.items, self.entryCount > 0
-            and string.format("%d entries added from the BLUEPRINTS block", self.entryCount)
-            or "nothing new in the BLUEPRINTS block"))
-    else
-        system.print(string.format("Blueprint Supply: %d blueprint entries, %d items", self.entryCount, #self.items))
-    end
+    system.print(string.format("Blueprint Supply: %d blueprint entries, %d items", self.entryCount, #self.items))
     for _, item in ipairs(self.items) do
         if item.isMaterial and item.makers == 0 then
             system.print("Blueprint Supply: no linked factory can make " .. item.name)
@@ -467,12 +718,84 @@ function Supply:refilled(item)
     return item.isMaterial and self.chained > 0 and (item.makers or 0) > 0
 end
 
+-- Whether each transfer unit finds out for itself whether its containers hold the item: some take from containers
+-- the board doesn't read, so one that finds none doesn't speak for the others. Only for what no linked factory makes:
+-- a honeycomb a factory makes stays with the factories when the storage lacks it.
+function Supply:perUnitStock(item)
+    return self.unreadUnits > 0 and (item.makers or 0) == 0
+end
+
+-- Whether the transfer units may find the item in containers the board doesn't read (perUnitStock), the storage
+-- holding less than a batch of it (or not linked)
+function Supply:maybeUnread(item)
+    if not self:perUnitStock(item) then
+        return false
+    end
+    if item.stock ~= nil then
+        return item.stock < item.batch
+    end
+    return self.containers.storage == nil
+end
+
+-- Whether this transfer unit moved a batch of the item during this run (from any of its containers)
+function Supply:knownSource(worker, item)
+    local items = self.canMove[worker]
+    return items ~= nil and items[item.id] == true
+end
+
+-- Notes that the unit took a batch of the item (moved true), or found less than a batch of it (false)
+function Supply:noteSource(worker, item, moved)
+    local items = self.canMove[worker]
+    if items == nil then
+        if not moved then
+            return
+        end
+        items = {}
+        self.canMove[worker] = items
+    end
+    items[item.id] = moved or nil
+end
+
+-- Whether this transfer unit found less than a batch of the item in its containers less than retryMinutes ago
+function Supply:missedBy(worker, item, time)
+    return worker ~= nil and time < (worker.missed[item.id] or 0)
+end
+
+-- How good an item that may be in unread containers (maybeUnread) is for this transfer unit: first when it moved
+-- some this run, else worth a try; nil when it takes only from read containers, or found none less than retryMinutes
+-- ago
+function Supply:unreadScore(worker, item, time)
+    if worker == nil or not worker.unread or self:missedBy(worker, item, time) then
+        return nil
+    end
+    return self:knownSource(worker, item) and FIRST_WITH_STOCK or FIRST_UNREAD
+end
+
+-- Once no transfer unit may find the item any more (each one found none in its containers, or takes only from the
+-- storage, read without it): when the first one tries again. nil while one may still find some.
+function Supply:retryAfterMisses(item, time)
+    local short = item.stock ~= nil and item.stock < item.batch
+    local soonest
+    for _, worker in ipairs(self.workers) do
+        if worker.kind == "transfer" and self:usable(worker) then
+            if self:missedBy(worker, item, time) then
+                local retryAt = worker.missed[item.id]
+                soonest = soonest and math.min(soonest, retryAt) or retryAt
+            elseif worker.unread or not short then
+                return nil
+            end
+        end
+    end
+    return soonest
+end
+
 -- Whether one more transfer batch on the item, by this unit, is needed on top of the other transfer units' batches,
 -- and the storage holds one for it and for each of the others not carrying one yet. A first unit always: its Maintain
 -- never moves more than needed, it jams if the storage lacks it. Another one only with stopEachBatch (each batch is
 -- decided anew) and the storage read; without a linked storage it tries, and once one jammed no other joins before
--- STORAGE_WAIT.
-function Supply:transferNeeded(item, worker)
+-- STORAGE_WAIT. For an item in unread containers (maybeUnread) the stock is unknown: a unit that may find some there
+-- joins, and lets go when it finds none.
+function Supply:transferNeeded(item, worker, time)
     local others, waiting = 0, 0
     for _, other in ipairs(item.transfers) do
         if other ~= worker then
@@ -489,29 +812,34 @@ function Supply:transferNeeded(item, worker)
     if not self.stopEachBatch or missing == nil or missing < (others + 1) * item.batch then
         return false
     end
+    if self:maybeUnread(item) then
+        return self:unreadScore(worker, item, time) ~= nil
+    end
     if item.stock ~= nil then
         return item.stock >= (waiting + 1) * item.batch
     end
     return self.containers.storage == nil and not item.stockEmpty
 end
 
--- How good an item is for a transfer unit, lower first (FIRST_WITH_STOCK ... WAIT_REFILL). nil: not for a transfer
--- unit now.
-function Supply:transferScore(item, time)
-    if item.done or time < item.transferRetryAt then
+-- How good an item is for this transfer unit, lower first (FIRST_WITH_STOCK ... WAIT_REFILL). nil: not for it now.
+function Supply:transferScore(item, time, worker)
+    if item.done or time < item.transferRetryAt or self:missedBy(worker, item, time) then
         return nil
     end
     local count = #item.transfers
     if count > 0 then
-        if time < item.extraRetryAt or not self:transferNeeded(item, nil) then
+        if time < item.extraRetryAt or not self:transferNeeded(item, worker, time) then
             return nil
         end
         return EXTRA + count / 100
     end
+    if item.stock ~= nil and item.stock >= item.batch then
+        return FIRST_WITH_STOCK
+    end
+    if self:maybeUnread(item) then
+        return self:unreadScore(worker, item, time)
+    end
     if item.stock ~= nil then
-        if item.stock >= item.batch then
-            return FIRST_WITH_STOCK
-        end
         return self:refilled(item) and WAIT_REFILL or nil
     end
     if self.containers.storage ~= nil then
@@ -522,10 +850,6 @@ function Supply:transferScore(item, time)
         return FIRST_UNKNOWN
     end
     return self:refilled(item) and WAIT_REFILL or nil
-end
-
-function Supply:wantsTransfer(item, time)
-    return self:transferScore(item, time) ~= nil
 end
 
 function Supply:wantsFactory(worker, item, time)
@@ -556,7 +880,7 @@ function Supply:pick(worker, time)
         local score
         if worker.kind == "transfer" then
             if item ~= worker.item then
-                score = self:transferScore(item, time)
+                score = self:transferScore(item, time, worker)
             end
         elseif self:wantsFactory(worker, item, time) then
             score = #item.factories > 0 and 1 or 0 -- an item nobody makes yet first
@@ -610,37 +934,43 @@ end
 -- After a restart, keep the units already working on a needed item: update their Maintain amount. A factory
 -- delivering to the storage gets its amount once the final container is read.
 function Supply:adoptRunningUnits()
-    if self.problem then
+    if self.problem or self.steppedDown then
         return
     end
     local time = now(self.system)
     for _, worker in ipairs(self.workers) do
-        local element = worker.element
-        if not worker.elsewhere and element.getState() ~= STOPPED then
-            local item = self.byId[mainOutput(element) or 0]
-            -- One transfer unit per item: the amounts are not read yet, the next ones join by the usual rule
-            local fits = item ~= nil and ((worker.kind == "transfer" and #item.transfers == 0)
-                or (worker.kind == "factory" and item.isMaterial and self:canMake(worker, item)))
-            if fits then
-                if worker.kind == "factory" and worker.toFinal then
-                    item.stockEmpty = true -- the previous run gave it to a factory: storage was short
-                end
-                self:assign(worker, item, time)
-                worker.phase = "work"
-                -- Its batch started before the board: before the first read of the storage, which doesn't count it
-                worker.workStart, worker.startedAt, worker.stopSent, worker.batchFrom = time, time, false, time
-                local amount = self:maintainFor(worker, item)
-                if amount ~= nil then
-                    element.startMaintain(amount)
-                    worker.maintain, worker.maintainAt = amount, time
-                end
-            end
+        self:adopt(worker, time)
+    end
+end
+
+-- A unit already at work on a needed item keeps it (a restart, or a satellite's unit joining)
+function Supply:adopt(worker, time)
+    local element = worker.element
+    if worker.item ~= nil or not self:usable(worker) or element.getState() == STOPPED then
+        return
+    end
+    local item = self.byId[mainOutput(element) or 0]
+    -- One transfer unit per item: the amounts are not read yet, the next ones join by the usual rule
+    local fits = item ~= nil and ((worker.kind == "transfer" and #item.transfers == 0)
+        or (worker.kind == "factory" and item.isMaterial and self:canMake(worker, item)))
+    if fits then
+        if worker.kind == "factory" and worker.toFinal then
+            item.stockEmpty = true -- the previous run gave it to a factory: storage was short
+        end
+        self:assign(worker, item, time)
+        worker.phase = "work"
+        -- Its batch started before the board: before the first read of the storage, which doesn't count it
+        worker.workStart, worker.startedAt, worker.stopSent, worker.batchFrom = time, time, false, time
+        local amount = self:maintainFor(worker, item)
+        if amount ~= nil then
+            element.startMaintain(amount)
+            worker.maintain, worker.maintainAt = amount, time
         end
     end
 end
 
 function Supply:tick()
-    if self.loading ~= nil or self.problem then
+    if self.loading ~= nil or self.problem or self.steppedDown then
         return
     end
     local time = now(self.system)
@@ -665,6 +995,10 @@ function Supply:tick()
         if self:usable(worker) then
             self:step(worker, time)
         end
+    end
+    if self.remote ~= nil then
+        -- The satellites' units' commands of this look, at once
+        self.remote:flush()
     end
 end
 
@@ -775,6 +1109,9 @@ function Supply:applyContents()
             item.transferJamAt, item.transferRetryAt, item.extraRetryAt = nil, 0, 0
             if item.problem == NOT_IN_STORAGE then
                 item.problem = nil
+            end
+            for _, worker in ipairs(self.workers) do
+                worker.missed[item.id] = nil
             end
         end
         local read = self.containers:inFinal(item.id)
@@ -954,6 +1291,25 @@ function Supply:watch(worker, state, time)
         end
     elseif state == MISSING_INGREDIENT then
         if worker.kind == "transfer" then
+            -- Its containers hold less than a batch now: it can't move more of it until they are filled
+            self:noteSource(worker, item, false)
+            if self:perUnitStock(item) then
+                -- Another unit may take from other containers: this one tries it again after retryMinutes, and the
+                -- item shows Not in storage once no unit may find it. A storage read showing a batch ends the wait
+                -- (applyContents).
+                worker.missed[item.id] = time + self.retrySeconds
+                item.transferJamAt = time
+                if #item.transfers > 1 then
+                    item.extraRetryAt = time + STORAGE_WAIT
+                else
+                    local retryAt = self:retryAfterMisses(item, time)
+                    if retryAt ~= nil then
+                        item.transferRetryAt, item.problem = retryAt, NOT_IN_STORAGE
+                    end
+                end
+                self:release(worker, time)
+                return
+            end
             if #item.transfers > 1 then
                 -- The storage ran short for several: this one lets go without marking the item, the others wait for
                 -- the stock, and no other one joins before the next storage read
@@ -1011,7 +1367,7 @@ function Supply:watch(worker, state, time)
             return
         end
         if worker.kind == "transfer" and #item.transfers > 1 then
-            if not self:transferNeeded(item, worker) then
+            if not self:transferNeeded(item, worker, time) then
                 -- The other units' batches cover what is left, or the storage lacks a batch for each
                 self:release(worker, time)
                 return
@@ -1052,6 +1408,10 @@ function Supply:readUnit(worker, item, time)
         end
     end
     local counted = self:countBatches(worker, item, info, time)
+    if worker.kind == "transfer" and (counted or carrying(worker)) then
+        -- It took a batch from its containers: it can move more of it later in this run
+        self:noteSource(worker, item, true)
+    end
     if counted or (worker.kind == "transfer" and worker.mergedState ~= worker.state) then
         -- At once: the next unit's decision in this same look must see this batch (in game all six factories of an
         -- item end their batches together), and a transfer unit that took a batch or stopped carrying one
@@ -1086,8 +1446,9 @@ function Supply:noOutput(worker, time)
     self:release(worker, time)
 end
 
+-- Whether the board can use a unit: not without output, not delivering elsewhere, not on a gone satellite
 function Supply:usable(worker)
-    return not worker.noOutput and not worker.elsewhere
+    return not worker.noOutput and not worker.elsewhere and not worker.away
 end
 
 function Supply:command(text)
@@ -1103,20 +1464,9 @@ function Supply:command(text)
         end
         for _, worker in ipairs(self.workers) do
             worker.noOutput = nil
+            worker.missed = {}
         end
         self.system.print("Blueprint Supply: every item is tried again")
-    elseif command == "reset" then
-        if self.databank == nil then
-            self.system.print("Blueprint Supply: no databank linked, the list is the BLUEPRINTS block")
-            return
-        end
-        Stored.reset(self.databank)
-        -- The units let go; the next ticks give them the new list's items or stop them
-        local time = now(self.system)
-        for _, worker in ipairs(self.workers) do
-            self:release(worker, time)
-        end
-        self:startLoading()
     elseif command == "reload" then
         if not self.containers:linked() then
             self.system.print("Blueprint Supply: no container linked to the board, the amounts come from the units")
@@ -1138,9 +1488,8 @@ function Supply:command(text)
     elseif command == "help" then
         local system = self.system
         system.print("Blueprint Supply commands:")
-        system.print("/reset - empty the databank: the list becomes what the BLUEPRINTS block holds now")
         system.print("/reload - read the linked containers now and list each item: in final container / needed, in storage")
-        system.print("/retry - try every item again now (after you filled the storage or fixed a unit's output)")
+        system.print("/retry - try every item again now (after you filled a container or fixed a unit's output)")
         system.print("/status - how many items are ready")
         system.print("/help - this list")
     end
@@ -1225,7 +1574,7 @@ function Supply:transferStatus(item, time)
     if item.problem == NOT_IN_STORAGE then
         return NOT_IN_STORAGE, retryText(item.transferRetryAt, time)
     end
-    if not item.isMaterial and item.stock ~= nil and item.stock < item.batch then
+    if not item.isMaterial and item.stock ~= nil and item.stock < item.batch and not self:maybeUnread(item) then
         return NOT_IN_STORAGE, ""
     end
     return WAITING, ""
@@ -1280,35 +1629,47 @@ function Supply:screenData()
         end
         return a[1] < b[1]
     end)
-    local units = { 0, 0, 0, 0, 0 } -- factories busy, factories, transfer units busy, transfer units, left out
+    -- factories busy, factories, transfer units busy, transfer units, left out; a gone satellite's units not at all
+    local units = { 0, 0, 0, 0, 0 }
     for _, worker in ipairs(self.workers) do
-        local busy = worker.item ~= nil and 1 or 0
-        if worker.kind == "factory" then
-            units[1], units[2] = units[1] + busy, units[2] + 1
-        else
-            units[3], units[4] = units[3] + busy, units[4] + 1
+        if not worker.away then
+            local busy = worker.item ~= nil and 1 or 0
+            if worker.kind == "factory" then
+                units[1], units[2] = units[1] + busy, units[2] + 1
+            else
+                units[3], units[4] = units[3] + busy, units[4] + 1
+            end
+            if not self:usable(worker) then
+                units[5] = units[5] + 1
+            end
         end
-        if not self:usable(worker) then
-            units[5] = units[5] + 1
+    end
+    local satellites = { 0, 0, 0 } -- satellite boards up, their transfer units, their factory units
+    for _, board in pairs(self.boards and self.boards.boards or {}) do
+        if board.up and board.role == "satellite" then
+            satellites[1] = satellites[1] + 1
+            satellites[2] = satellites[2] + (board.transfers or 0)
+            satellites[3] = satellites[3] + (board.factories or 0)
         end
     end
     local finalName, storageName = self.containers:names()
-    return { p = self.problem or "", l = self.loading and self.loadingText or "", d = done, n = #self.items, u = units,
-        r = rows, c = { finalName, storageName } }
+    return { p = self.steppedDown or self.problem or "", l = self.loading and self.loadingText or "", d = done,
+        n = #self.items, u = units, r = rows, c = { finalName, storageName }, s = satellites }
 end
 
 local function field(value)
     return (tostring(value):gsub("[\t\n\r]", " "))
 end
 
--- The screen's data as text: a first line (format, ready, total, units, containers, problem, loading), then one line
--- per item, fields separated by tabs. Built and read with Lua's string functions: dkjson cost 160,000 instructions a
--- second for 140 items.
+-- The screen's data as text: a first line (format, ready, total, units, containers, problem, loading, satellite
+-- boards, their transfer units and factory units), then one line per item, fields separated by tabs. Built and read
+-- with Lua's string functions: dkjson cost 160,000 instructions a second for 140 items.
 function Supply:screenText()
     local data = self:screenData()
-    local units, containers = data.u, data.c
+    local units, containers, satellites = data.u, data.c, data.s
     local lines = { table.concat({ "BS1", data.d, data.n, units[1], units[2], units[3], units[4], units[5],
-        field(containers[1]), field(containers[2]), field(data.p), field(data.l) }, "\t") }
+        field(containers[1]), field(containers[2]), field(data.p), field(data.l), satellites[1], satellites[2],
+        satellites[3] }, "\t") }
     for _, row in ipairs(data.r) do
         lines[#lines + 1] = table.concat({ field(row[1]), row[2], row[3], row[4], row[5], field(row[6]), row[7],
             field(row[8]), field(row[9]), row[10] }, "\t")

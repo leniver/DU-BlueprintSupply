@@ -49,7 +49,7 @@ local function split(line)
     end
 end
 
--- The board's text (Supply:screenText) as { d, n, u, c, p, l, r }
+-- The board's text (Supply:screenText) as { d, n, u, c, p, l, r, sat }
 local function decode(text)
     local data
     for line in text:gmatch('[^\n]+') do
@@ -60,7 +60,9 @@ local function decode(text)
             end
             data = { d = tonumber(f[2]) or 0, n = tonumber(f[3]) or 0,
                 u = { tonumber(f[4]) or 0, tonumber(f[5]) or 0, tonumber(f[6]) or 0, tonumber(f[7]) or 0, tonumber(f[8]) or 0 },
-                c = { f[9] or '', f[10] or '' }, p = f[11] or '', l = f[12] or '', r = {} }
+                c = { f[9] or '', f[10] or '' }, p = f[11] or '', l = f[12] or '', r = {},
+                -- satellite boards found, their transfer units, their factory units
+                sat = { tonumber(f[13]) or 0, tonumber(f[14]) or 0, tonumber(f[15]) or 0 } }
         else
             data.r[#data.r + 1] = { f[1] or '', tonumber(f[2]) or 0, tonumber(f[3]) or -1, tonumber(f[4]) or 4,
                 tonumber(f[5]) or 0, f[6] or '', tonumber(f[7]) or 0, f[8] or '', f[9] or '', tonumber(f[10]) or -1 }
@@ -275,6 +277,16 @@ chipX = chipX + chip(chipX, chipY, 'FACTORIES', string.format('%d / %d', units[1
 chipX = chipX + chip(chipX, chipY, 'TRANSFER UNITS', string.format('%d / %d', units[3], units[4])) + 8 * s
 if units[5] > 0 then
     chipX = chipX + chip(chipX, chipY, string.format('%d LEFT OUT', units[5]), '', RED) + 8 * s
+end
+local satellites = Data.sat or { 0, 0, 0 }
+if satellites[1] > 0 then
+    -- The satellite boards' units, apart: this version doesn't drive them yet
+    local value = string.format('%d board%s · %d transfer unit%s', satellites[1], satellites[1] == 1 and '' or 's',
+        satellites[2], satellites[2] == 1 and '' or 's')
+    if satellites[3] > 0 then
+        value = value .. string.format(' · %d factor%s', satellites[3], satellites[3] == 1 and 'y' or 'ies')
+    end
+    chipX = chipX + chip(chipX, chipY, 'SATELLITES', value) + 8 * s
 end
 if (containers[1] or '') ~= '' then
     chipX = chipX + chip(chipX, chipY, 'FINAL', containers[1]) + 8 * s

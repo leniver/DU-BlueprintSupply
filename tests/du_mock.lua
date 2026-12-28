@@ -21,6 +21,10 @@ function M.addEvents(object)
             entry[1](entry[2] or object, ...)
         end
     end
+    -- A board restarted in place: its script's handlers start afresh
+    function object:clearEvents()
+        handlers = {}
+    end
     return object
 end
 
@@ -57,6 +61,23 @@ function M.newWorld(options)
         return unit.output == "storage" and self.storage or self.bp
     end
 
+    -- A transfer unit's input containers in plug order: "storage" or boxes from newBox (default: the storage)
+    ---@return any[]
+    function world:inputsOf(unit)
+        return unit.inputs or { "storage" }
+    end
+
+    -- The first input container holding a batch of the item, or nil
+    function world:sourceOf(unit, batch)
+        for _, input in ipairs(self:inputsOf(unit)) do
+            local content = input == "storage" and self.storage or input.content
+            if (content[unit.recipe] or 0) >= batch then
+                return content
+            end
+        end
+        return nil
+    end
+
     function world:tryRun(unit)
         if unit.maintain > 0 and (self:outputOf(unit)[unit.recipe] or 0) >= unit.maintain then
             unit.state = PENDING
@@ -64,9 +85,10 @@ function M.newWorld(options)
         end
         local batch = self:batchOf(unit)
         if unit.kind == "transfer" then
-            if (self.storage[unit.recipe] or 0) >= batch then
-                self.storage[unit.recipe] = self.storage[unit.recipe] - batch
-                unit.carry, unit.state, unit.runEnd = batch, RUNNING, self.time + self.transferTime
+            local source = self:sourceOf(unit, batch)
+            if source ~= nil then
+                source[unit.recipe] = source[unit.recipe] - batch
+                unit.carry, unit.carryFrom, unit.state, unit.runEnd = batch, source, RUNNING, self.time + self.transferTime
             else
                 unit.state = MISSING_INGREDIENT
             end
@@ -130,7 +152,13 @@ function M.newWorld(options)
             return { { type = 1, name = "item out", elementId = id } }
         end
         element.getInPlugs = function()
-            return { { type = 1, name = "item in", elementId = world.storageLocalId }, { type = 8, name = "control", elementId = 1 } }
+            local plugs = {}
+            for _, input in ipairs(world:inputsOf(unit)) do
+                plugs[#plugs + 1] = { type = 1, name = "item in",
+                    elementId = input == "storage" and world.storageLocalId or input.localId }
+            end
+            plugs[#plugs + 1] = { type = 8, name = "control", elementId = unit.boardId or 1 }
+            return plugs
         end
         element.getItemId = function() return itemId end
         element.getName = function() return name end
@@ -190,7 +218,8 @@ function M.newWorld(options)
                 -- StopHard: the ingredients of the current batch go back to the input
                 if unit.state == RUNNING or unit.state == OUTPUT_FULL or unit.state == NO_OUTPUT then
                     if unit.kind == "transfer" then
-                        world.storage[unit.recipe] = (world.storage[unit.recipe] or 0) + unit.carry
+                        local source = unit.carryFrom or world.storage
+                        source[unit.recipe] = (source[unit.recipe] or 0) + unit.carry
                     end
                     unit.refunds = (unit.refunds or 0) + 1
                 end
@@ -207,6 +236,8 @@ function M.newWorld(options)
             world:tryRun(unit)
         end
         unit.element = element
+        self.unitOf = self.unitOf or {}
+        self.unitOf[element] = unit -- newBoard sets the board on its control plug
         table.insert(self.units, unit)
         return unit
     end
@@ -251,20 +282,55 @@ function M.newWorld(options)
         return container
     end
 
-    -- A databank: string values by key, "" for a missing key like the game
-    function world:newDatabank()
-        local databank = { values = {} }
-        local element = {}
-        element.getClass = function() return "DataBankUnit" end
-        element.getItemId = function() return 3 end
-        element.getName = function() return "Databank" end
-        element.getLocalId = function() return 99 end
-        element.setStringValue = function(key, value) databank.values[key] = tostring(value) end
-        element.getStringValue = function(key) return databank.values[key] or "" end
-        element.hasKey = function(key) return databank.values[key] ~= nil end
-        element.clearValue = function(key) databank.values[key] = nil return true end
-        element.clear = function() databank.values = {} end
-        databank.element = element
+    -- A container only on transfer units' inputs (unit.inputs), not linked to the board: the board can't read it
+    function world:newBox(name)
+        self.nextLocalId = (self.nextLocalId or 100) + 1
+        return { localId = self.nextLocalId, name = name, content = {} }
+    end
+
+    -- A databank several boards share: string values by key, "" for a missing key like the game. Each board links its
+    -- own view (databank:view()); what another board wrote shows `delay` seconds later (until then, the value before).
+    function world:newDatabank(delay)
+        local databank = { entries = {}, delay = delay or 0, views = 0 }
+        function databank:view()
+            self.views = self.views + 1
+            local me = self.views
+            local function visible(entry)
+                if entry.writer == me or world.time - entry.at >= databank.delay then
+                    return entry.value
+                end
+                return entry.previous
+            end
+            local element = {}
+            element.getClass = function() return "DataBankUnit" end
+            element.getItemId = function() return 3 end
+            element.getName = function() return "Databank" end
+            element.getLocalId = function() return 99 end
+            element.setStringValue = function(key, value)
+                local entry = databank.entries[key]
+                databank.entries[key] = { value = tostring(value), at = world.time, writer = me,
+                    previous = entry and entry.value or nil }
+            end
+            element.getStringValue = function(key)
+                local entry = databank.entries[key]
+                return entry and visible(entry) or ""
+            end
+            element.getKeyList = function()
+                local keys = {}
+                for key, entry in pairs(databank.entries) do
+                    if visible(entry) ~= nil then
+                        keys[#keys + 1] = key
+                    end
+                end
+                table.sort(keys)
+                return keys
+            end
+            element.clearValue = function(key)
+                databank.entries[key] = nil
+                return 1
+            end
+            return element
+        end
         return databank
     end
 
@@ -376,24 +442,39 @@ function M.newWorld(options)
         return screen
     end
 
-    -- The control unit, its links and the system object
-    function world:newBoard(links)
+    -- The control unit, its links and the system object. Several boards can run in one world: each has its own local
+    -- id (1, 2, ...), timers and prints (system.printed; world.prints gets every board's).
+    function world:newBoard(links, boardName)
         local unit = M.addEvents({})
+        world.boards = world.boards or {}
+        local boardId = #world.boards + 1
         local plugs = {}
         for index, element in ipairs(links) do
             local name = "slot" .. index
             unit[name] = element
             plugs[#plugs + 1] = { name = name, type = "x" }
+            local industry = world.unitOf and world.unitOf[element]
+            if industry ~= nil then
+                industry.boardId = boardId
+            end
         end
         unit.getOutPlugs = function() return plugs end
-        unit.getLocalId = function() return 1 end
-        unit.setTimer = function(id, seconds) world.timers[id] = { every = seconds, next = world.time + seconds } end
-        unit.stopTimer = function(id) world.timers[id] = nil end
+        unit.getLocalId = function() return boardId end
+        unit.getName = function() return boardName or ("Programming board " .. boardId) end
+        unit.timers = {}
+        unit.setTimer = function(id, seconds) unit.timers[id] = { every = seconds, next = world.time + seconds } end
+        unit.stopTimer = function(id) unit.timers[id] = nil end
         unit.hideWidget = function() end
         unit.exit = function() end
+        world.timers = unit.timers -- the last board's, for the tests that run one board by hand
+        world.boards[boardId] = unit
         local system = M.addEvents({})
+        system.printed = {}
         system.getArkTime = function() return world.time end
-        system.print = function(text) table.insert(world.prints, text) end
+        system.print = function(text)
+            table.insert(world.prints, text)
+            table.insert(system.printed, text)
+        end
         system.getItem = function(id)
             local item = world.items[id] or {}
             return { id = id, displayName = item.name or ("Item " .. id), iconPath = item.icon or "" }
@@ -402,28 +483,39 @@ function M.newWorld(options)
         system.isItemInClass = function(itemId, className)
             return className == "TransferUnit" and itemId == M.TRANSFER_UNIT
         end
-        world.timers = {}
+        unit.system = system
         return unit, system
     end
 
-    -- Runs the server and the board's timers (the timer handlers run in id order, like several DU timers)
-    function world:run(unit, seconds)
+    -- A board stops (the player stops it): its onStop runs, then its timers no more
+    function world:stopBoard(unit)
+        unit:triggerEvent("onStop")
+        for id in pairs(unit.timers) do
+            unit.timers[id] = nil
+        end
+    end
+
+    -- Runs the server and every board's timers, board by board (the timer handlers run in id order, like several DU
+    -- timers). The first argument is not used any more: every board runs.
+    function world:run(_, seconds)
         for _ = 1, seconds do
             self:advance()
-            local due = {}
-            for id, timer in pairs(self.timers) do
-                if self.time >= timer.next then
-                    timer.next = self.time + math.max(1, timer.every)
-                    due[#due + 1] = id
+            for _, unit in ipairs(self.boards or {}) do
+                local due = {}
+                for id, timer in pairs(unit.timers) do
+                    if self.time >= timer.next then
+                        timer.next = self.time + math.max(1, timer.every)
+                        due[#due + 1] = id
+                    end
                 end
-            end
-            table.sort(due)
-            for _, id in ipairs(due) do
-                unit:triggerEvent("onTimer", id)
-                if id == "screenLink" and self.screen then
-                    -- the screen renders a few frames between two link polls
-                    self.screen.frame()
+                table.sort(due)
+                for _, id in ipairs(due) do
                     unit:triggerEvent("onTimer", id)
+                    if id == "screenLink" and self.screen then
+                        -- the screen renders a few frames between two link polls
+                        self.screen.frame()
+                        unit:triggerEvent("onTimer", id)
+                    end
                 end
             end
         end

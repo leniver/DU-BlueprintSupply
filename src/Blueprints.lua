@@ -181,27 +181,6 @@ function Blueprints.parse(text, _, slice)
     return items, entries
 end
 
--- Calls fn with each flat object of a text (other characters than brackets, commas and spaces are an error); returns
--- nil or the error. For the databank's older JSON list.
-function Blueprints.eachEntry(text, fn)
-    local pos = 1
-    while true do
-        local start = find(text, "[^%s%[%],]", pos)
-        if start == nil then
-            return nil
-        end
-        if sub(text, start, start) ~= "{" then
-            return 'unexpected "' .. sub(text, start, start) .. '"'
-        end
-        local entry, after = readEntry(text, start)
-        if entry == nil then
-            return after
-        end
-        fn(entry)
-        pos = after
-    end
-end
-
 -- The amount the units maintain: what is needed, rounded up to a whole unit
 function Blueprints.setTargets(items)
     for _, item in ipairs(items) do

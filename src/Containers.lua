@@ -3,7 +3,10 @@
 --   Every transfer unit must deliver there.
 -- * The storage: the transfer units' input. A factory delivers either to the storage, which the transfer units then
 --   empty into the final container, or straight to the final container.
--- When linked to the board, both are read every 30 seconds (updateContent allows one call per 30 s).
+-- * Other inputs: a transfer unit may also take from other containers (elements, say). The board doesn't read them;
+--   such a unit gets worker.unread, and finds out by trying what they hold.
+-- When linked to the board, the final container and the storage are read every 30 seconds (updateContent allows one
+-- call per 30 s).
 
 local Containers = {}
 Containers.__index = Containers
@@ -51,19 +54,61 @@ local function mostCommon(lists, excluded)
     return best
 end
 
+-- The storage: the container most transfer units take from. A tie (transfer units with several input containers)
+-- goes to the one the most factories deliver to, then to one linked to the board, then to the first plug: plug order
+-- alone could make the board take an element container for the storage and leave the factories out.
+local function chooseStorage(workers, finalId, linked)
+    local stats, order = {}, {}
+    for _, worker in ipairs(workers) do
+        for _, id in ipairs(worker.inputIds or {}) do
+            if id ~= finalId then
+                local entry = stats[id]
+                if entry == nil then
+                    entry = { id = id, transfers = 0, factories = 0, linked = linked[id] ~= nil }
+                    stats[id], order[#order + 1] = entry, entry
+                end
+                entry.transfers = entry.transfers + 1
+            end
+        end
+    end
+    for _, worker in ipairs(workers) do
+        local entry = worker.kind ~= "transfer" and worker.outputId ~= nil and stats[worker.outputId] or nil
+        if entry ~= nil then
+            entry.factories = entry.factories + 1
+        end
+    end
+    local best
+    for _, entry in ipairs(order) do
+        local better = best == nil or entry.transfers > best.transfers
+            or (entry.transfers == best.transfers and (entry.factories > best.factories
+                or (entry.factories == best.factories and entry.linked and not best.linked)))
+        if better then
+            best = entry
+        end
+    end
+    return best and best.id or nil
+end
+
 ---@param elements table[] Linked elements with getContent (containers, hubs)
----@param workers table[] The units; each gets outputId, its output's local id
+---@param workers table[] The units; each gets outputId, its output's local id; a transfer unit also inputIds, its
+--- input containers, and unread, true when one of them isn't read by the board
 ---@param boardId integer|nil The board's local id (it is on every unit's input plugs)
 function Containers.find(elements, workers, boardId)
     local self = setmetatable({ boxes = {}, byId = {} }, Containers)
     for _, element in ipairs(elements) do
         self.byId[element.getLocalId()] = element
     end
-    local transferInputs, factoryOutputs, outputs = {}, {}, {}
+    local transfers, factoryOutputs, outputs = 0, {}, {}
     for _, worker in ipairs(workers) do
         worker.outputId = linkedIds(worker.element, "getOutPlugs")[1]
         if worker.kind == "transfer" then
-            transferInputs[#transferInputs + 1] = linkedIds(worker.element, "getInPlugs")
+            transfers = transfers + 1
+            worker.inputIds = {}
+            for _, id in ipairs(linkedIds(worker.element, "getInPlugs")) do
+                if id ~= boardId then
+                    worker.inputIds[#worker.inputIds + 1] = id
+                end
+            end
             if worker.outputId ~= nil and not outputs[worker.outputId] then
                 outputs[worker.outputId] = true
                 outputs[#outputs + 1] = worker.outputId
@@ -85,14 +130,20 @@ function Containers.find(elements, workers, boardId)
             table.concat(lines, ", ")
     end
 
-    if #transferInputs > 0 then
+    if transfers > 0 then
         self.finalId = outputs[1]
-        self.storageId = mostCommon(transferInputs, { [boardId or -1] = true, [self.finalId or -1] = true })
+        self.storageId = chooseStorage(workers, self.finalId, self.byId)
     else
         self.finalId = mostCommon(factoryOutputs, {})
     end
     self.final = self.finalId and self.byId[self.finalId] or nil
     self.storage = self.storageId and self.byId[self.storageId] or nil
+
+    for _, worker in ipairs(workers) do
+        if worker.kind == "transfer" then
+            self:markUnread(worker)
+        end
+    end
 
     for index, element in ipairs({ self.final, self.storage }) do
         if element ~= nil then
@@ -103,6 +154,32 @@ function Containers.find(elements, workers, boardId)
     self.finalBox = self.final and self.boxes[1] or nil
     self.storageBox = self.storage and self.boxes[#self.boxes] or nil
     return self
+end
+
+-- Whether a transfer unit also takes from containers the board doesn't read: other inputs than the storage, or the
+-- storage itself when it isn't linked
+function Containers:markUnread(worker)
+    worker.unread = false
+    for _, id in ipairs(worker.inputIds or {}) do
+        if id ~= self.finalId and not (id == self.storageId and self.storage ~= nil) then
+            worker.unread = true
+        end
+    end
+end
+
+-- A unit that joins later (a satellite board's): its plugs, against the final container and storage already chosen.
+-- excluded: the boards' local ids (on the units' control plugs).
+function Containers:place(worker, excluded)
+    worker.outputId = linkedIds(worker.element, "getOutPlugs")[1]
+    if worker.kind == "transfer" then
+        worker.inputIds = {}
+        for _, id in ipairs(linkedIds(worker.element, "getInPlugs")) do
+            if not excluded[id] then
+                worker.inputIds[#worker.inputIds + 1] = id
+            end
+        end
+        self:markUnread(worker)
+    end
 end
 
 -- A container's name when it is linked to the board, else its local id

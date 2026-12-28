@@ -65,7 +65,7 @@ end
 
 local function startBoard(world, links, blueprints, options)
     options = options or {}
-    local unit, system = world:newBoard(links)
+    local unit, system = world:newBoard(links, options.name)
     local Supply = freshSupply()
     local supply = Supply.start({
         unit = unit, system = system, blueprints = blueprints,
@@ -393,47 +393,6 @@ do
     check(order.updates > 0 and voxels.updates > 0, "both containers read")
     local data = screenData(world)
     check(data ~= nil and data.c[1] == "Order 2" and data.c[2] == "Voxels", "screen names the containers")
-end
-
-------------------------------------------------------------------------------------------------------------------------
-currentTest = "databank"
-do
-    local A = '[{"Id":"2053573878","Name":"Matte dark gray plastic","Quantity":100,"Category":"Materials"}]'
-    local B = '[{"Id":"5824030","Name":"Space Core Unit XL","Quantity":1,"Category":"Elements"},' ..
-        '{"Id":"2053573878","Name":"Matte dark gray plastic","Quantity":50,"Category":"Materials"}]'
-    local C = '[{"Id":"2952839305","Name":"Matte gray plastic","Quantity":30,"Category":"Materials"}]'
-    local world = newWorld()
-    local databank = world:newDatabank()
-    local function boot(block)
-        local supply, unit, system = startBoard(world, { databank.element }, block)
-        local needs = {}
-        for _, item in ipairs(supply.items) do
-            needs[item.id] = item.needed
-        end
-        return supply, needs, system
-    end
-    local _, needs = boot(A)
-    check(needs[DARK_GRAY] == 100, "first paste stored")
-    _, needs = boot(A)
-    check(needs[DARK_GRAY] == 100, "restart with the same block adds nothing")
-    _, needs = boot(A .. "\n" .. B)
-    check(needs[DARK_GRAY] == 150 and needs[CORE] == 1, "a JSON added below: only it is added")
-    _, needs = boot("\n\n")
-    check(needs[DARK_GRAY] == 150 and needs[CORE] == 1, "an emptied block (new configuration) keeps the list")
-    _, needs = boot(C)
-    check(needs[DARK_GRAY] == 150 and needs[GRAY] == 30, "a new paste in place of the old one is added")
-    _, needs = boot(C .. "\n[ {")
-    check(needs[GRAY] == nil, "a bad JSON stores nothing")
-    local supply, needsBefore, system = boot(C)
-    check(needsBefore[GRAY] == 30 and needsBefore[DARK_GRAY] == 150, "the bad paste changed nothing")
-    system:triggerEvent("onInputText", "/reset")
-    local after = {}
-    for _, item in ipairs(supply.items) do
-        after[item.id] = item.needed
-    end
-    check(after[GRAY] == 30 and after[DARK_GRAY] == nil, "/reset: the list is the block's content, at once")
-    _, needs = boot(C)
-    check(needs[GRAY] == 30 and needs[DARK_GRAY] == nil, "and stays so after a restart")
 end
 
 ------------------------------------------------------------------------------------------------------------------------
@@ -1083,6 +1042,575 @@ do
     check(supply2.workers[1].noOutput == true and supply2.workers[1].item == nil, "jammed unit left out within 30 s")
     world2:run(supply2.unit, 60)
     check(itemOf(supply2, CORE).done, "item done by the other unit")
+end
+
+------------------------------------------------------------------------------------------------------------------------
+currentTest = "elements in containers the board doesn't read"
+do
+    -- The request of 2026-12-21: the transfer unit also takes from element containers not linked to the board. The
+    -- storage the board reads (Voxels) has no element: they are tried in the other containers anyway.
+    local ADJUSTOR, WAITING, NOT_IN_STORAGE = 8000001, 4, 5
+    local world = newWorld()
+    world.storage[GRAY] = 300
+    local elements = world:newBox("Elements")
+    elements.content[CORE] = 3
+    local transfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer 1")
+    transfer.inputs = { "storage", elements }
+    local order = world:newContainer("blueprint", "Order 2")
+    local voxels = world:newContainer("storage", "Voxels")
+    local screen = world:newScreen()
+    -- Gray first: the unit works on it until the storage was read, which shows no core and no adjustor
+    local blueprint = '[{"Id":"2952839305","Name":"Matte gray plastic","Quantity":300,"Category":"Materials"},' ..
+        '{"Id":"5824030","Name":"Space Core Unit XL","Quantity":3,"Category":"Elements"},' ..
+        '{"Id":"8000001","Name":"Adjustor","Quantity":1,"Category":"Elements"}]'
+    local supply, unit = startBoard(world, { transfer.element, order.element, voxels.element, screen.element },
+        blueprint, { retryMinutes = 5 })
+    local _, storageName = supply.containers:names()
+    check(storageName == "Voxels", "the storage is Voxels: " .. storageName)
+    check(supply.unreadUnits == 1, "the transfer unit takes from a container the board doesn't read")
+    local printed = false
+    for _, text in ipairs(world.prints) do
+        printed = printed or text:find("1 transfer unit also takes from containers the board doesn't read", 1, true) ~= nil
+    end
+    check(printed, "the Lua chat says so")
+
+    world:run(unit, 120)
+    local core, adjustor = itemOf(supply, CORE), itemOf(supply, ADJUSTOR)
+    check(core.stock == 0 and #itemOf(supply, GRAY).transfers == 1, "storage read without cores, the unit on the gray")
+    local function transferColumn(name)
+        for _, row in ipairs(screenData(world).r) do
+            if row[1] == name then
+                return row[7]
+            end
+        end
+    end
+    check(transferColumn("Space Core Unit XL") == WAITING, "screen: the core waits for a transfer unit, not "
+        .. "Not in storage: " .. tostring(transferColumn("Space Core Unit XL")))
+
+    for _ = 1, 15 do
+        world:run(unit, 60)
+        if core.done and itemOf(supply, GRAY).done then
+            break
+        end
+    end
+    check(core.done and world.bp[CORE] == 3 and elements.content[CORE] == 0, "the 3 cores moved from the element "
+        .. "container: " .. tostring(world.bp[CORE]))
+    check(itemOf(supply, GRAY).done and world.bp[GRAY] == 300, "and the gray from Voxels")
+    check(supply:knownSource(supply.workers[1], core), "the board remembers the unit can move cores")
+    check(not adjustor.done and adjustor.problem == NOT_IN_STORAGE
+        and transferColumn("Adjustor") == NOT_IN_STORAGE, "the adjustor, in no container, shows Not in storage")
+    local function tries(id)
+        local count = 0
+        for _, maintain in ipairs(transfer.maintains) do
+            count = count + (maintain[1] == id and 1 or 0)
+        end
+        return count
+    end
+    local before = tries(ADJUSTOR)
+    check(before >= 1, "the adjustor was tried")
+    world:run(unit, 4 * 60)
+    check(tries(ADJUSTOR) == before, "not again before retryMinutes")
+    world:run(unit, 2 * 60)
+    check(tries(ADJUSTOR) == before + 1, "once again after retryMinutes, tries " .. tries(ADJUSTOR))
+    elements.content[ADJUSTOR] = 1 -- someone brings one
+    supply.system:triggerEvent("onInputText", "/retry")
+    world:run(unit, 30)
+    check(adjustor.done and world.bp[ADJUSTOR] == 1, "moved after /retry")
+end
+
+currentTest = "no container linked to the board"
+do
+    -- In game 2026-12-28: a second board with 4 transfer units and no container linked said they "also" take from
+    -- containers it doesn't read; they take from those alone
+    local world = newWorld()
+    local elements = world:newBox("Elements")
+    local links = {}
+    for i = 1, 4 do
+        local transfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer " .. i)
+        transfer.inputs = { "storage", elements }
+        links[#links + 1] = transfer.element
+    end
+    world:newContainer("blueprint", "Order 2")
+    world:newContainer("storage", "Voxels")
+    startBoard(world, links, "\n")
+    local line
+    for _, text in ipairs(world.prints) do
+        line = line or (text:find("from containers the board doesn't read", 1, true) and text)
+    end
+    check(line ~= nil and line:find("4 transfer units take from", 1, true) ~= nil and not line:find("also", 1, true),
+        "the units take from unread containers alone: " .. tostring(line))
+    check(world.commands == 0, "no list: no command sent to the units")
+end
+
+currentTest = "storage among several inputs"
+do
+    -- Transfer units with the same two input containers: the storage is the one the factories deliver to, then the
+    -- one linked to the board, whatever the plug order. The first plug won before: the board took the element
+    -- container for the storage, read neither, and left out the factories delivering to Voxels.
+    for _, factoryOutput in ipairs({ "storage", "bp" }) do
+        local world = newWorld()
+        local elements = world:newBox("Elements")
+        local links = {}
+        for i = 1, 2 do
+            local transfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer " .. i)
+            transfer.inputs = { elements, "storage" }
+            links[#links + 1] = transfer.element
+        end
+        links[#links + 1] = world:newIndustry("factory", HONEYCOMBER, "Refiner 01", nil, factoryOutput).element
+        links[#links + 1] = world:newContainer("blueprint", "Order 2").element
+        links[#links + 1] = world:newContainer("storage", "Voxels").element
+        local supply = startBoard(world, links, EXAMPLE)
+        local _, storageName = supply.containers:names()
+        local label = factoryOutput == "storage" and "factory into Voxels" or "factory into Order 2"
+        check(storageName == "Voxels" and supply.problem == nil, label .. ": the storage is Voxels: " .. storageName)
+        check(supply.chained == (factoryOutput == "storage" and 1 or 0) and not supply.workers[3].elsewhere,
+            label .. ": the refiner isn't left out")
+        check(supply.unreadUnits == 2, label .. ": both transfer units also take from the element container")
+    end
+end
+
+currentTest = "each transfer unit tries its own containers"
+do
+    -- Two transfer units with different element containers: one that finds no core doesn't keep the other from it.
+    -- Tried before the storage's first read, and after it (both units busy on gray until then).
+    for _, afterRead in ipairs({ false, true }) do
+        local world = newWorld()
+        local boxA, boxB = world:newBox("Elements A"), world:newBox("Elements B")
+        boxB.content[CORE] = 2
+        local first = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer 1")
+        first.inputs = { "storage", boxA }
+        local second = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer 2")
+        second.inputs = { "storage", boxB }
+        local order, voxels = world:newContainer("blueprint", "Order 2"), world:newContainer("storage", "Voxels")
+        local blueprint = '[{"Id":"5824030","Name":"Space Core Unit XL","Quantity":2,"Category":"Elements"}]'
+        if afterRead then
+            -- A honeycomb for each unit, 8 batches each: busy for about 90 s, the storage is read after about 35 s
+            world.storage[GRAY], world.storage[BEIGE] = 80, 80
+            blueprint = '[{"Id":"2952839305","Name":"Matte gray plastic","Quantity":80,"Category":"Materials"},'
+                .. '{"Id":"2393759360","Name":"Matte beige plastic (cold)","Quantity":80,"Category":"Materials"},'
+                .. blueprint:sub(2)
+        end
+        local supply = startBoard(world, { first.element, second.element, order.element, voxels.element }, blueprint)
+        if afterRead then
+            world:run(supply.unit, 45)
+            check(itemOf(supply, CORE).stock == 0 and #itemOf(supply, CORE).transfers == 0,
+                "after the read: the storage shows no core, nobody tried it yet")
+        end
+        local start = world.time
+        local core = itemOf(supply, CORE)
+        for _ = 1, 300 do
+            world:run(supply.unit, 1)
+            if core.done then
+                break
+            end
+        end
+        local label = afterRead and "after the storage read" or "before the storage read"
+        check(core.done and world.bp[CORE] == 2, label .. ": the unit with the cores moved them")
+        check(world.time - start < 120, string.format("%s: within 2 min, not after retryMinutes (%d s)", label,
+            world.time - start))
+        local firstTries = 0
+        for _, maintain in ipairs(first.maintains) do
+            firstTries = firstTries + (maintain[1] == CORE and 1 or 0)
+        end
+        check(firstTries <= 1, label .. ": the unit without cores tried once at most, " .. firstTries)
+        check(supply:knownSource(supply.workers[2], core) and not supply:knownSource(supply.workers[1], core),
+            label .. ": the board knows which unit can move cores")
+    end
+end
+
+currentTest = "several transfer units on an element from other containers"
+do
+    -- The storage can't say how many there are: the units that may find some join while the need covers their
+    -- batches, and never move one beyond it
+    local world = newWorld()
+    local elements = world:newBox("Elements")
+    elements.content[CORE] = 20
+    local links = {}
+    for i = 1, 3 do
+        local transfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer " .. i)
+        transfer.inputs = { "storage", elements }
+        links[#links + 1] = transfer.element
+    end
+    links[#links + 1] = world:newContainer("blueprint", "Order 2").element
+    links[#links + 1] = world:newContainer("storage", "Voxels").element
+    local blueprint = '[{"Id":"5824030","Name":"Space Core Unit XL","Quantity":12,"Category":"Elements"}]'
+    local supply = startBoard(world, links, blueprint)
+    world:run(supply.unit, 300)
+    local core = itemOf(supply, CORE)
+    check(core.done and world.bp[CORE] == 12 and elements.content[CORE] == 8, "exactly 12 moved: "
+        .. tostring(world.bp[CORE]))
+    check((world.mostTransfers[CORE] or 0) >= 2, "several units on it at once, most "
+        .. tostring(world.mostTransfers[CORE]))
+end
+
+------------------------------------------------------------------------------------------------------------------------
+currentTest = "satellite board"
+do
+    -- Every board runs the same configuration (2026-12-28): the board with the screen is the master, a board with a
+    -- databank and no screen a satellite. A satellite reads no container and no blueprint: it says what it is and
+    -- finds the master through the databank, which drives its units.
+    local function said(system, text)
+        for _, line in ipairs(system.printed) do
+            if line:find(text, 1, true) then
+                return line
+            end
+        end
+    end
+    local world = newWorld()
+    world.storage[CORE] = 1
+    local databank = world:newDatabank(1) -- a value another board wrote shows 1 s later
+    local masterTransfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer M")
+    local order, voxels = world:newContainer("blueprint", "Order 2"), world:newContainer("storage", "Voxels")
+    local master, masterUnit, masterSystem = startBoard(world, { masterTransfer.element, order.element,
+        voxels.element, world:newScreen().element, databank:view() },
+        '[{"Id":"5824030","Name":"Space Core Unit XL","Quantity":1,"Category":"Elements"}]', { name = "Master" })
+    local satelliteUnits, links = {}, { databank:view() }
+    for i = 1, 4 do
+        satelliteUnits[i] = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer S" .. i)
+        links[#links + 1] = satelliteUnits[i].element
+    end
+    local _, satelliteUnit, satelliteSystem = startBoard(world, links, "\n\n", { name = "Programming board xs [2]" })
+    check(said(masterSystem, "master board (screen and databank linked)") ~= nil, "the master says what it is")
+    check(said(satelliteSystem, "satellite board (databank linked, no screen): 4 transfer units, 0 factory units")
+        ~= nil, "the satellite says what it is: " .. tostring(satelliteSystem.printed[1]))
+    for _, text in ipairs({ "final container", "storage", "Paste the blueprint", "containers the board doesn't read",
+        "BLUEPRINTS block" }) do
+        check(said(satelliteSystem, text) == nil, "the satellite expects no container or blueprint: " .. text)
+    end
+
+    world:run(masterUnit, 5)
+    check(said(satelliteSystem, "master board found: Master [1]") ~= nil, "the satellite found the master")
+    check(said(masterSystem, "satellite board found: Programming board xs [2], 4 transfer units, 0 factory units") ~= nil,
+        "the master found the satellite")
+    world:run(masterUnit, 12)
+    local delay = said(satelliteSystem, "databank delay from the master:")
+    check(delay ~= nil and delay:find("1.00 s (median", 1, true) ~= nil, "the satellite measured the delay: "
+        .. tostring(delay))
+    check(said(masterSystem, "databank delay from Programming board xs [2]:") ~= nil, "and the master")
+    check(itemOf(master, CORE).done and world.bp[CORE] == 1, "the one core moved, by one unit of either board")
+    check(said(satelliteSystem, "no master board") == nil, "no waiting message while the master runs")
+    -- In game 2026-12-28 the screen didn't show the satellite's units: a SATELLITES chip does
+    local function screenShows(text)
+        for _, value in ipairs(world.screen.texts) do
+            if value == text then
+                return true
+            end
+        end
+        return false
+    end
+    local data = screenData(world)
+    check(data ~= nil and data.sat[1] == 1 and data.sat[2] == 4 and data.sat[3] == 0,
+        "the master's screen gets the satellite and its 4 transfer units")
+    check(screenShows("SATELLITES") and screenShows("1 board · 4 transfer units"), "and shows them")
+    check(#world.screen.errors == 0, "no render error: " .. tostring(world.screen.errors[1]))
+
+    world:stopBoard(satelliteUnit)
+    world:run(masterUnit, 2)
+    check(said(masterSystem, "satellite board Programming board xs [2] is gone") ~= nil,
+        "the master sees the satellite stop")
+    check(screenData(world).sat[1] == 0 and not screenShows("SATELLITES"), "and the screen no longer shows it")
+    for _, unit in ipairs(satelliteUnits) do
+        check(unit.state == 1, unit.name .. " stopped with its board")
+    end
+end
+
+-- A master (1 transfer unit, the containers, the screen) and a satellite (4 transfer units) on one databank, the
+-- blueprint of "several transfer units on one item"
+local function boardsWorld(delay)
+    local world = newWorld()
+    world.storage[DARK_GRAY], world.storage[YELLOW], world.storage[CORE] = 3000, 400, 5
+    local databank = world:newDatabank(delay)
+    local own = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer M1")
+    local screen = world:newScreen()
+    local blueprint = '[{"Id":"2053573878","Name":"Matte dark gray plastic","Quantity":2000,"Category":"Materials"},'
+        .. '{"Id":"3311407122","Name":"Matte dark yellow plastic (cold)","Quantity":300,"Category":"Materials"},'
+        .. '{"Id":"5824030","Name":"Space Core Unit XL","Quantity":3,"Category":"Elements"}]'
+    local master, masterUnit, masterSystem = startBoard(world, { own.element, world:newContainer("blueprint", "Order 2")
+        .element, world:newContainer("storage", "Voxels").element, screen.element, databank:view() }, blueprint,
+        { name = "Master" })
+    local remote, links = {}, { databank:view() }
+    for i = 1, 4 do
+        remote[i] = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer S" .. i)
+        links[#links + 1] = remote[i].element
+    end
+    local _, satelliteUnit = startBoard(world, links, "\n", { name = "Satellite" })
+    return { world = world, master = master, masterUnit = masterUnit, masterSystem = masterSystem, own = own,
+        remote = remote, satelliteUnit = satelliteUnit }
+end
+
+local function allDone(supply)
+    for _, item in ipairs(supply.items) do
+        if not item.done then
+            return false
+        end
+    end
+    return true
+end
+
+local function moved(units)
+    local total = 0
+    for _, unit in ipairs(units) do
+        for _, amount in pairs(unit.produced) do
+            total = total + amount
+        end
+    end
+    return total
+end
+
+local function errorsPrinted(world)
+    for _, line in ipairs(world.prints) do
+        if line:find("^Blueprint Supply %(") then
+            return line
+        end
+    end
+    return nil
+end
+
+currentTest = "the master drives the satellite's units"
+do
+    for _, delay in ipairs({ 0, 1 }) do
+        local label = string.format("databank delay %d s: ", delay)
+        local b = boardsWorld(delay)
+        local world, master = b.world, b.master
+        local start = world.time
+        for _ = 1, 30 do
+            world:run(b.masterUnit, 60)
+            if allDone(master) then
+                break
+            end
+        end
+        check(allDone(master), label .. "all done")
+        check(world.bp[DARK_GRAY] - 2000 < 10 and world.bp[YELLOW] - 300 < 10 and world.bp[CORE] == 3,
+            string.format("%snever beyond the need: %d / 2000, %d / 300, %d / 3", label, world.bp[DARK_GRAY],
+                world.bp[YELLOW], world.bp[CORE]))
+        local busy = 0
+        for _, unit in ipairs(b.remote) do
+            busy = busy + (moved({ unit }) > 0 and 1 or 0)
+        end
+        check(busy == 4, label .. "every satellite unit moved some, " .. busy .. " of 4")
+        check((world.mostTransfers[DARK_GRAY] or 0) >= 4, label .. "units of both boards on the dark gray at once, most "
+            .. tostring(world.mostTransfers[DARK_GRAY]))
+        -- One unit alone: 2,000 in batches of 10 every 11 s or so, about 37 min
+        check(world.time - start < 15 * 60, string.format("%sdone in %d min", label, (world.time - start) // 60))
+        check(screenData(world).u[4] == 5, label .. "the master's screen counts 5 transfer units")
+        world:run(b.masterUnit, 30)
+        for _, unit in ipairs({ b.own, table.unpack(b.remote) }) do
+            check(unit.state == 1, label .. unit.name .. " stopped at the end")
+        end
+        check(errorsPrinted(world) == nil, label .. "no error: " .. tostring(errorsPrinted(world)))
+    end
+end
+
+currentTest = "a satellite stops, restarts"
+do
+    local b = boardsWorld(0)
+    local world, master = b.world, b.master
+    world:run(b.masterUnit, 120)
+    check(moved(b.remote) > 0, "the satellite's units at work")
+    world:stopBoard(b.satelliteUnit)
+    world:run(b.masterUnit, 30)
+    for _, unit in ipairs(b.remote) do
+        check(unit.state == 1, unit.name .. " ends its batch and stops with its board")
+    end
+    check(screenData(world).u[4] == 1, "the master counts its own transfer unit only")
+    local frozen = moved(b.remote)
+    world:run(b.masterUnit, 120)
+    check(moved(b.remote) == frozen, "the satellite's units stay stopped")
+    check(moved({ b.own }) > 0, "the master's own unit goes on")
+
+    -- The board restarts in place (same local id): its units are taken back
+    local unit = b.satelliteUnit
+    unit:clearEvents()
+    unit.system:clearEvents()
+    freshSupply().start({ unit = unit, system = unit.system, blueprints = "\n" })
+    world:run(b.masterUnit, 60)
+    check(moved(b.remote) > frozen, "after its restart the satellite's units move again")
+    for _ = 1, 30 do
+        world:run(b.masterUnit, 60)
+        if allDone(master) then
+            break
+        end
+    end
+    check(allDone(master) and world.bp[DARK_GRAY] - 2000 < 10 and world.bp[YELLOW] - 300 < 10
+        and world.bp[CORE] == 3, string.format("all done, never beyond the need: %d, %d, %d", world.bp[DARK_GRAY],
+            world.bp[YELLOW], world.bp[CORE]))
+    check(errorsPrinted(world) == nil, "no error: " .. tostring(errorsPrinted(world)))
+end
+
+currentTest = "the master stops"
+do
+    local b = boardsWorld(0)
+    local world = b.world
+    world:run(b.masterUnit, 120)
+    world:stopBoard(b.masterUnit)
+    world:run(b.masterUnit, 30)
+    for _, unit in ipairs({ b.own, table.unpack(b.remote) }) do
+        check(unit.state == 1, unit.name .. " ends its batch and stops")
+    end
+    local frozen = moved(b.remote) + moved({ b.own })
+    world:run(b.masterUnit, 600)
+    check(moved(b.remote) + moved({ b.own }) == frozen, "and nothing moves any more")
+end
+
+currentTest = "a satellite unit delivering elsewhere"
+do
+    local b = boardsWorld(0)
+    local world = b.world
+    b.remote[4].outputLocalId = 555 -- another container
+    -- Its report is read once the satellite runs: restart the satellite so its plugs are described again
+    local unit = b.satelliteUnit
+    world:stopBoard(unit)
+    unit:clearEvents()
+    unit.system:clearEvents()
+    freshSupply().start({ unit = unit, system = unit.system, blueprints = "\n" })
+    world:run(b.masterUnit, 300)
+    local said = false
+    for _, line in ipairs(b.masterSystem.printed) do
+        said = said or line:find("Transfer S4, on satellite board [2], delivers to [555], not to the final container",
+            1, true) ~= nil
+    end
+    check(said, "the master names it")
+    check(moved({ b.remote[4] }) == 0, "and leaves it out")
+    check(moved({ b.remote[1], b.remote[2], b.remote[3] }) > 0, "the others work")
+end
+
+currentTest = "random setups over several boards"
+do
+    -- The overproduction rules hold whatever board the units are on: factories and transfer units spread at random
+    -- over the master and one or two satellites, with or without a databank delay
+    local items = { BEIGE, DARK_GRAY, YELLOW, GRAY, MARBLE, LIGHT_BEIGE }
+    local scenarios = 0
+    for seed = 101, 116 do
+        math.randomseed(seed)
+        local batch = math.random(30, 400)
+        local world = newWorld({ factoryBatch = batch, factoryTime = math.random(60, 240) })
+        local toStorage = math.random() < 0.6
+        local stopEachBatch = math.random() < 0.75
+        local databank = world:newDatabank(math.random(0, 1))
+        local entries, bpBefore, storageBefore = {}, {}, {}
+        for index, id in ipairs(items) do
+            if math.random() < 0.8 then
+                entries[#entries + 1] = string.format('{"Id":"%d","Name":"Item %d","Quantity":%.3f,"Category":"Materials"}',
+                    id, index, math.random(1, 4000) + math.random())
+                world.storage[id] = math.random() < 0.4 and math.random(0, 2000) or nil
+                world.bp[id] = math.random() < 0.3 and math.random(0, 3000) or nil
+                storageBefore[id], bpBefore[id] = world.storage[id], world.bp[id]
+            end
+        end
+        local boards = { {}, {}, math.random() < 0.5 and {} or nil } -- master, satellite, maybe a second one
+        local function place(unit)
+            local index = math.random(1, #boards)
+            table.insert(boards[index], unit.element)
+        end
+        for i = 1, math.random(1, 6) do
+            local unit = world:newIndustry("factory", HONEYCOMBER, "Refiner " .. i, nil, toStorage and "storage" or nil)
+            unit.speed = 0.7 + math.random() * 0.6
+            place(unit)
+        end
+        local transfers = toStorage and math.random(1, 6) or math.random(0, 4)
+        for i = 1, transfers do
+            place(world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer " .. i))
+        end
+        -- The master needs a transfer unit of its own to know the storage
+        table.insert(boards[1], world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer M").element)
+        transfers = transfers + 1
+        local masterLinks = boards[1]
+        masterLinks[#masterLinks + 1] = world:newContainer("blueprint", "Order 2").element
+        masterLinks[#masterLinks + 1] = world:newContainer("storage", "Voxels").element
+        masterLinks[#masterLinks + 1] = world:newScreen().element
+        masterLinks[#masterLinks + 1] = databank:view()
+        local ok, master = pcall(startBoard, world, masterLinks, "[" .. table.concat(entries, ",") .. "]",
+            { stopEachBatch = stopEachBatch, switchMinutes = math.random(0, 1) * 30, name = "Master" })
+        for index = 2, #boards do
+            local links = boards[index]
+            links[#links + 1] = databank:view()
+            startBoard(world, links, "\n", { stopEachBatch = stopEachBatch, name = "Satellite " .. index })
+        end
+        if ok and master.problem == nil and #entries > 0 then
+            scenarios = scenarios + 1
+            for _ = 1, 16 * 60 do
+                world:run(nil, 60)
+                if allDone(master) then
+                    break
+                end
+            end
+            check(allDone(master), "seed " .. seed .. ": all done")
+            for _, item in ipairs(master.items) do
+                local made = 0
+                for _, unit in ipairs(world.units) do
+                    if unit.kind == "factory" then
+                        made = made + (unit.produced[item.id] or 0)
+                    end
+                end
+                local need = math.max(0, item.target - (bpBefore[item.id] or 0) - (storageBefore[item.id] or 0))
+                check(made - need < batch + 20, string.format("seed %d, %s: made %d for %d to make (batch %d)", seed,
+                    item.name, made, need, batch))
+                if toStorage then
+                    local beyond = (world.bp[item.id] or 0) - math.max(item.target, bpBefore[item.id] or 0)
+                    check(beyond < 10, string.format("seed %d, %s: %d moved beyond the need", seed, item.name, beyond))
+                end
+            end
+            check(errorsPrinted(world) == nil, "seed " .. seed .. ": no error: " .. tostring(errorsPrinted(world)))
+        end
+    end
+    check(scenarios >= 12, "most random setups ran: " .. scenarios)
+end
+
+currentTest = "satellite waits for the master"
+do
+    local world = newWorld()
+    local databank = world:newDatabank()
+    local transfer = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer S1")
+    local _, satelliteUnit, satelliteSystem = startBoard(world, { databank:view(), transfer.element },
+        '[{"Id":"5824030","Name":"Space Core Unit XL","Quantity":1,"Category":"Elements"}]', { name = "Satellite" })
+    local function said(text)
+        for _, line in ipairs(satelliteSystem.printed) do
+            if line:find(text, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+    check(said("BLUEPRINTS block of a satellite board is ignored"), "a paste in a satellite is said to be ignored")
+    world:run(satelliteUnit, 12)
+    check(said("no master board on this databank yet"), "no master after 10 s: said")
+    local masterUnit = select(2, startBoard(world, { databank:view(), world:newScreen().element }, "\n",
+        { name = "Master" }))
+    world:run(satelliteUnit, 3)
+    check(said("master board found: Master [2]"), "a master started later is found")
+    -- The master vanishes without its onStop (game closed): its timers stop, its heartbeat stays as last written
+    masterUnit.timers = {}
+    world:run(satelliteUnit, 7)
+    check(said("master board Master [2] is gone"), "a master whose heartbeat stopped is gone after 5 s")
+end
+
+currentTest = "two master boards"
+do
+    -- Two boards with a screen on one databank: the lower local id stays master, the other lets its units go
+    local world = newWorld()
+    world.storage[GRAY] = 3000
+    local databank = world:newDatabank()
+    local first = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer A")
+    local second = world:newIndustry("transfer", Mock.TRANSFER_UNIT, "Transfer B")
+    local blueprint = '[{"Id":"2952839305","Name":"Matte gray plastic","Quantity":2000,"Category":"Materials"}]'
+    local masterA, unitA, systemA = startBoard(world, { first.element, world:newScreen().element, databank:view() },
+        blueprint, { name = "Board A" })
+    local masterB, _, systemB = startBoard(world, { second.element, world:newScreen().element, databank:view() },
+        blueprint, { name = "Board B" })
+    world:run(unitA, 5)
+    check(masterB.steppedDown ~= nil and masterB.steppedDown:find("Board A [1]", 1, true) ~= nil,
+        "board B steps down: " .. tostring(masterB.steppedDown))
+    check(masterA.steppedDown == nil, "board A stays master")
+    local saidA = false
+    for _, line in ipairs(systemA.printed) do
+        saidA = saidA or line:find("another master board on this databank, Board B [2]", 1, true) ~= nil
+    end
+    check(saidA, "board A names the other master")
+    check(#systemB.printed > 0 and systemB.printed[#systemB.printed]:find("has the lower local id", 1, true) ~= nil,
+        "board B says why")
+    world:run(unitA, 30)
+    check(second.state == 1 and masterB.workers[1].item == nil, "board B's unit ends its batch and stays stopped")
+    check(first.state == 2 or #first.maintains > 1, "board A's unit goes on")
 end
 
 ------------------------------------------------------------------------------------------------------------------------
